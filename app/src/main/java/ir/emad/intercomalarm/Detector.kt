@@ -88,57 +88,95 @@ object FrameAnalyzer {
     }
 }
 
-/** Learned ring fingerprint (v2). Replaces the old single-frequency calibration. */
+/** Learned ring fingerprint. v3 adds a quality grade (2=خوب 1=متوسط 0=ضعیف). */
 data class RingProfile(
     val bands: DoubleArray,
     val peakDb: Double,
     val baselineDb: Double,
-    val dominantFreqHz: Double
+    val dominantFreqHz: Double,
+    val quality: Int = 2
 ) {
+    val qualityLabel: String get() = when (quality) {
+        2 -> "خوب"; 1 -> "متوسط"; else -> "ضعیف ولی ذخیره شد"
+    }
+
     fun encode(): String =
-        "v2|$peakDb|$baselineDb|$dominantFreqHz|" + bands.joinToString(",") { "%.5f".format(it) }
+        "v3|$peakDb|$baselineDb|$dominantFreqHz|$quality|" +
+            bands.joinToString(",") { "%.5f".format(it) }
 
     companion object {
         fun decode(s: String?): RingProfile? {
             if (s.isNullOrBlank()) return null
             return try {
                 val p = s.split("|")
-                if (p.size != 5 || p[0] != "v2") return null
-                val bands = p[4].split(",").map { it.toDouble() }.toDoubleArray()
-                if (bands.size != FrameAnalyzer.BAND_CENTERS.size) return null
-                RingProfile(bands, p[1].toDouble(), p[2].toDouble(), p[3].toDouble())
+                when {
+                    p.size == 6 && p[0] == "v3" -> {
+                        val bands = p[5].split(",").map { it.toDouble() }.toDoubleArray()
+                        if (bands.size != FrameAnalyzer.BAND_CENTERS.size) return null
+                        RingProfile(bands, p[1].toDouble(), p[2].toDouble(),
+                            p[3].toDouble(), p[4].toInt().coerceIn(0, 2))
+                    }
+                    p.size == 5 && p[0] == "v2" -> { // v1.1/v1.2 profiles still work
+                        val bands = p[4].split(",").map { it.toDouble() }.toDoubleArray()
+                        if (bands.size != FrameAnalyzer.BAND_CENTERS.size) return null
+                        RingProfile(bands, p[1].toDouble(), p[2].toDouble(), p[3].toDouble(), 2)
+                    }
+                    else -> null
+                }
             } catch (_: Exception) { null }
         }
 
         /**
-         * Build a profile from ring-phase frames, or null if no real ring was heard.
-         * A real ring must be LOUD and SUSTAINED well above the ambient baseline
-         * measured just before, and spectrally consistent across frames.
-         * Ambient room noise (the v1.0 bug: it "learned" ~499 Hz of room sound at
-         * about -43 dB) is rejected here.
+         * Build a profile from ring-phase frames, or null if no ring was heard.
+         *
+         * v1.3 — forgiving learning. v1.1/v1.2 demanded a loud (≥-40 dB and
+         * ≥ baseline+10), long (≥12 frames), perfectly consistent ring, so on
+         * a real intercom — especially through a quiet narrowband Bluetooth
+         * SCO mic — it kept saying «یاد نگرفتم، ضعیفه». Now the best captured
+         * profile is accepted and graded خوب/متوسط/ضعیف instead of rejected.
+         * Only pure silence, ambient-only sound (peak barely above the room
+         * baseline — the v1.0 ~499 Hz bug), a 1–2 frame click, and broadband
+         * noise (no tonal fingerprint) are still rejected.
          */
         fun learn(frames: List<ShortArray>, baselineDb: Double): RingProfile? {
             if (frames.isEmpty()) return null
             val dbs = frames.map { FrameAnalyzer.rmsDb(it, it.size) }
             val peak = dbs.max()
-            val loudThreshold = maxOf(-40.0, baselineDb + 10.0)
-            val loudIdx = dbs.indices.filter { dbs[it] >= loudThreshold }
-            // need >= ~0.77 s of loud ring (12 x 64 ms frames), not a click/voice blip
-            if (loudIdx.size < 12) return null
-            if (peak < loudThreshold + 2) return null
-            val vectors = loudIdx.map { FrameAnalyzer.bandVector(frames[it], frames[it].size) }
+            if (peak < -62.0) return null                 // silence
+            val margin = peak - baselineDb
+            if (margin < 4.0) return null                  // ambient only, no ring
+            // candidate ring frames: clearly above ambient, near the peak.
+            // Auto-gain: everything is relative to baseline/peak, never an
+            // absolute loudness bar a quiet SCO mic cannot reach.
+            val candThreshold = maxOf(baselineDb + 2.5, peak - 14.0)
+            val candIdx = dbs.indices.filter { dbs[it] >= candThreshold }
+            if (candIdx.size < 3) return null              // click, not a ring
+            // energy-weighted average fingerprint (loudest frames count most)
             val avg = DoubleArray(FrameAnalyzer.BAND_CENTERS.size)
-            for (v in vectors) for (i in avg.indices) avg[i] += v[i] / vectors.size
+            var wSum = 0.0
+            val vectors = candIdx.map { FrameAnalyzer.bandVector(frames[it], frames[it].size) }
+            for ((k, idx) in candIdx.withIndex()) {
+                val w = 10.0.pow((dbs[idx] - peak) / 10.0)
+                wSum += w
+                for (i in avg.indices) avg[i] += vectors[k][i] * w
+            }
+            if (wSum <= 0) return null
+            for (i in avg.indices) avg[i] /= wSum
             val sum = avg.sum(); if (sum > 0) for (i in avg.indices) avg[i] /= sum
-            // consistency: most loud frames must look like the average fingerprint
-            val consistent = vectors.count { FrameAnalyzer.cosine(it, avg) >= 0.70 }
-            if (consistent < vectors.size * 0.7) return null
-            // tonality: a ring concentrates power; speech/noise spreads it.
-            // Reject if the top-3 bands hold too little of the profile.
+            // tonality: a ring concentrates power in a few bands; averaged
+            // broadband noise spreads it (top-3 ≈ 0.17) and is not a ring.
             val top3 = avg.sortedDescending().take(3).sum()
-            if (top3 < 0.45) return null
-            val loudest = frames[loudIdx.maxByOrNull { dbs[it] } ?: loudIdx.first()]
-            return RingProfile(avg, peak, baselineDb, FrameAnalyzer.dominantFreq(loudest, loudest.size))
+            if (top3 < 0.30) return null
+            val consistent = vectors.count { FrameAnalyzer.cosine(it, avg) >= 0.60 }
+            val consistency = consistent.toDouble() / vectors.size
+            val quality = when {
+                margin >= 10 && candIdx.size >= 10 && consistency >= 0.8 && top3 >= 0.60 -> 2
+                margin >= 5 && candIdx.size >= 5 && top3 >= 0.45 -> 1
+                else -> 0 // weak but saved — better than rejecting forever
+            }
+            val loudest = frames[candIdx.maxByOrNull { dbs[it] } ?: candIdx.first()]
+            return RingProfile(avg, peak, baselineDb,
+                FrameAnalyzer.dominantFreq(loudest, loudest.size), quality)
         }
     }
 
@@ -181,9 +219,18 @@ class RingDetector(var config: DetectorConfig) {
         return if (p != null) {
             val sim = FrameAnalyzer.cosine(FrameAnalyzer.bandVector(frame, length), p.bands)
             lastSimilarity = sim
-            // must be clearly above the room baseline from learning time,
-            // near the sensitivity threshold, AND sound like the learned ring
-            db >= maxOf(config.thresholdDb - 6, p.baselineDb + 5) && sim >= 0.78
+            // v1.3: thresholds adapt to the learned profile's quality and to
+            // how loud the ring actually was when learned. A quiet ring
+            // learned at -49 dB through a Bluetooth mic must still be
+            // detectable at -49 dB — the old absolute bar made learning and
+            // detection disagree. Weaker profile -> slightly looser match.
+            val simThreshold = when (p.quality) { 2 -> 0.78; 1 -> 0.72; else -> 0.65 }
+            val marginNeeded = when (p.quality) { 2 -> 5.0; 1 -> 4.0; else -> 2.5 }
+            val dbThreshold = maxOf(
+                p.baselineDb + marginNeeded,
+                minOf(config.thresholdDb - 6, p.peakDb - 8)
+            )
+            db >= dbThreshold && sim >= simThreshold
         } else {
             lastSimilarity = 0.0
             db >= config.thresholdDb

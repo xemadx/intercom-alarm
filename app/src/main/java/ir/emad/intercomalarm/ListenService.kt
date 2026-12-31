@@ -20,6 +20,19 @@ class ListenService : Service() {
     companion object {
         const val ACTION_STOP = "ir.emad.intercomalarm.STOP"
         const val ACTION_STOP_ALARM = "ir.emad.intercomalarm.STOP_ALARM"
+        /**
+         * v1.3 double-alarm fix. The ONLY alarm sound is AlarmPlayer's siren.
+         * The notification must be silent. The old "alarm" channel was created
+         * by an earlier version WITH the system default sound, and Android
+         * never lets an app change an existing channel's sound — so calling
+         * createNotificationChannel("alarm", …setSound(null)) in v1.2 changed
+         * nothing, and ~0.5 s after the alarm screen opened the heads-up
+         * notification dinged on top of the siren (alarm ×2). Fix: delete the
+         * old channel and post on a brand-new silent channel id.
+         */
+        const val ALARM_CHANNEL_ID = "alarm_silent_v3"
+        const val LEGACY_ALARM_CHANNEL_ID = "alarm"
+        const val NOTIFICATION_SILENT = true
         @Volatile var running = false
         @Volatile var lastDb = -96.0
         @Volatile var lastHit = false
@@ -70,13 +83,15 @@ class ListenService : Service() {
 
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("listen", "شنود آیفون", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel("listen_silent_v3", "شنود آیفون", NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null); enableVibration(false); setShowBadge(false)
+        })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1,
             Intent(this, ListenService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, "listen")
+        return Notification.Builder(this, "listen_silent_v3")
             .setContentTitle("آیفون‌یار در حال شنود است 🎧")
             .setContentText("صدا فقط روی همین گوشی پردازش می‌شود")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -152,10 +167,13 @@ class ListenService : Service() {
         AlarmPlayer.start(this, Prefs.getVibrate(this))
         val gen = AlarmPlayer.generation
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("alarm", "آلارم آیفون", NotificationManager.IMPORTANCE_HIGH).apply {
+        // remove the legacy channel that still carries the default ding
+        try { nm.deleteNotificationChannel(LEGACY_ALARM_CHANNEL_ID) } catch (_: Exception) {}
+        nm.createNotificationChannel(NotificationChannel(ALARM_CHANNEL_ID, "آلارم آیفون", NotificationManager.IMPORTANCE_HIGH).apply {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             enableVibration(false) // vibration is owned by AlarmPlayer so stop always cancels it
-            setSound(null, null)
+            setSound(null, null)   // silent: AlarmPlayer is the one sound source
+            setShowBadge(false)
         })
         val alarmIntent = Intent(this, AlarmActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -166,7 +184,7 @@ class ListenService : Service() {
         val stopPi = PendingIntent.getService(this, 3,
             Intent(this, ListenService::class.java).setAction(ACTION_STOP_ALARM),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val notif = Notification.Builder(this, "alarm")
+        val notif = Notification.Builder(this, ALARM_CHANNEL_ID)
             .setContentTitle("🔔 آیفون زنگ خورد!")
             .setContentText("یکی دم دره — برای قطع آلارم بزن")
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
@@ -175,7 +193,14 @@ class ListenService : Service() {
             .setContentIntent(full)
             .addAction(android.R.drawable.ic_media_pause, "قطع آلارم ✋", stopPi)
             .setAutoCancel(true)
-            .setVibrate(longArrayOf(0))
+            // belt and braces: no sound, no vibration, alert only once —
+            // the siren from AlarmPlayer is the single alarm sound.
+            // (Notification.Builder has no setSilent; silent channel +
+            // null sound/vibrate + no defaults is the native equivalent.)
+            .setSound(null)
+            .setVibrate(null)
+            .setDefaults(0)
+            .setOnlyAlertOnce(true)
             .build()
         nm.notify(2, notif)
         // also try direct launch (works when app recently used / permission granted)

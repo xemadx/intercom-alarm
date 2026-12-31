@@ -284,8 +284,9 @@ class MainActivity : Activity() {
     private fun refreshCalib(migrated: Boolean = false) {
         val p = Prefs.getProfile(this)
         calibText.text = when {
-            p != null -> "✅ صدای زنگت رو یاد گرفته (حدود ${p.dominantFreqHz.toInt()} هرتز) — " +
-                "فقط همون صدا آلارم می‌زنه، نه هر صدای بلندی."
+            p != null -> "✅ صدای زنگت رو یاد گرفته (حدود ${p.dominantFreqHz.toInt()} هرتز، " +
+                "کیفیت: ${p.qualityLabel}) — فقط همون صدا آلارم می‌زنه، نه هر صدای بلندی." +
+                if (p.quality == 0) " اگه خواستی دقیق‌تر بشه، گوشی رو نزدیک‌تر آیفون بذار و دوباره یاد بده." else ""
             migrated -> "⚠️ یادگیری قبلی اشتباه بود و حذف شد. یک بار دیگه «یاد بگیر» رو بزن " +
                 "و وقتی گفت، آیفون رو بزن تا دقیقاً همون صدا رو یاد بگیره."
             else -> "هنوز یاد نگرفته — الان فقط با بلندی صدا تشخیص می‌ده و ممکنه اشتباه آلارم بزنه. " +
@@ -435,8 +436,11 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+                // lower quartile, not median: if the ring (or a noise) starts
+                // during the baseline phase it must not inflate the baseline
+                // and make the real ring look "too weak" by comparison
                 val baseline = if (baseDbs.isEmpty()) -55.0
-                    else baseDbs.sorted()[baseDbs.size / 2]
+                    else baseDbs.sorted()[baseDbs.size / 4]
                 // phase 2: wait for the ring
                 val frames = mutableListOf<ShortArray>()
                 val ringEnd = System.currentTimeMillis() + 10_000
@@ -448,22 +452,32 @@ class MainActivity : Activity() {
                     val db = FrameAnalyzer.rmsDb(f, n)
                     if (db > peakDb) peakDb = db
                     val remainSec = ((ringEnd - System.currentTimeMillis()) / 1000).toInt() + 1
-                    if (remainSec != lastShownSec || db > baseline + 10) {
+                    if (remainSec != lastShownSec || db > baseline + 3) {
                         lastShownSec = remainSec
-                        val hearing = db > baseline + 10
+                        val hearing = db > baseline + 3
+                        // halfway with nothing heard yet: guide, don't fail —
+                        // still listening, user can move closer and ring again
+                        // without restarting the whole flow
+                        val tooQuiet = remainSec <= 5 && peakDb < baseline + 4
                         runOnUiThread {
                             level.progress = ((db + 70) / 70 * 100).toInt().coerceIn(0, 100)
                             levelText.text = "سطح صدا: ${db.toInt()} dB"
-                            calibText.text = if (hearing)
-                                "🔔 دارم می‌شنومش… ادامه بده!"
-                            else
-                                "🎧 ۲) الان آیفون رو بزن! ($remainSec ثانیه وقت داری)"
+                            calibText.text = when {
+                                hearing -> "🔔 دارم می‌شنومش… ادامه بده!"
+                                tooQuiet -> "🔉 صداش ضعیفه… گوشی یا هندزفری رو نزدیک‌تر آیفون بذار " +
+                                    "و دوباره زنگ بزن ($remainSec ثانیه وقت داری)"
+                                else -> "🎧 ۲) الان آیفون رو بزن! ($remainSec ثانیه وقت داری)"
+                            }
                         }
                     }
-                    // enough loud ring captured? finish early
-                    if (frames.size >= 24 && frames.size % 8 == 0) {
-                        profile = RingProfile.learn(frames, baseline)
-                        if (profile != null) break
+                    // enough ring captured? finish early on a decent profile;
+                    // a weak one keeps collecting to the end, then is saved
+                    // anyway (ضعیف ولی ذخیره شد) instead of rejected
+                    if (frames.size >= 12 && frames.size % 4 == 0) {
+                        val candidate = RingProfile.learn(frames, baseline)
+                        if (candidate != null && candidate.quality >= 1) {
+                            profile = candidate; break
+                        }
                     }
                 }
                 if (profile == null && !learnCancelled) profile = RingProfile.learn(frames, baseline)
@@ -482,11 +496,13 @@ class MainActivity : Activity() {
                     result != null -> {
                         Prefs.setProfile(this, result)
                         refreshCalib()
-                        Toast.makeText(this, "یاد گرفت ✅ دقیقاً همون صدا رو", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this,
+                            "یاد گرفت ✅ (کیفیت: ${result.qualityLabel})", Toast.LENGTH_LONG).show()
                     }
                     else -> calibText.text =
-                        "❌ صدای زنگ شنیده نشد، دوباره بزن. (بلندترین صدا: ${peakDb.toInt()} dB) " +
-                        "گوشی رو نزدیک‌تر آیفون بذار و وقتی گفت «الان بزن»، زنگ رو بزن و نگه دار."
+                        "❌ اصلاً صدای زنگی شنیده نشد. (بلندترین صدا: ${peakDb.toInt()} dB) " +
+                        "گوشی یا هندزفری رو بچسبون نزدیک آیفون و دوباره «یاد بگیر» رو بزن؛ " +
+                        "وقتی گفت «الان بزن»، زنگ رو بزن و نگه دار."
                 }
             }
         }.start()

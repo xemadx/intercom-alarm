@@ -44,7 +44,10 @@ object AlarmPlayer {
         ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     } catch (_: Exception) { null }
 
-    fun start(ctx: Context, vibrate: Boolean) {
+    /** Single playback instance: synchronized + already-playing dedupe, so a
+     *  second trigger (activity + notification + detector) can never stack
+     *  a second siren on top of the first. */
+    @Synchronized fun start(ctx: Context, vibrate: Boolean) {
         if (playing) return
         playing = true
         val gen = ++generation
@@ -129,7 +132,7 @@ object AlarmPlayer {
     }
 
     /** Stops tone AND vibration immediately, from any caller/context. Idempotent. */
-    fun stop(ctx: Context) {
+    @Synchronized fun stop(ctx: Context) {
         playing = false
         vibThread?.interrupt(); vibThread = null
         thread?.interrupt(); thread = null

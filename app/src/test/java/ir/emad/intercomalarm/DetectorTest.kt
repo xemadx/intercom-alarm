@@ -63,14 +63,75 @@ class DetectorTest {
         assertNull(RingProfile.learn(ambient, baselineDb = -45.0))
     }
 
-    @Test fun learnRejectsSilenceAndQuiet() {
+    @Test fun learnRejectsSilence() {
         assertNull(RingProfile.learn(frames({ ShortArray(1024) }), baselineDb = -55.0))
-        assertNull(RingProfile.learn(frames({ sine(1200.0, 0.005) }), baselineDb = -55.0))
     }
 
-    @Test fun learnRejectsShortBlip() {
+    // ---- v1.3 forgiving learning: quiet/short/SCO rings must learn ----
+
+    @Test fun learnAcceptsQuietRing() {
+        // ~-49 dB ring over -55 baseline: v1.2 rejected this as «ضعیفه»
+        val p = RingProfile.learn(frames({ sine(1200.0, 0.005) }), baselineDb = -55.0)
+        assertNotNull("quiet ring must learn", p)
+        assertTrue("quality=${p!!.quality}", p.quality >= 1)
+    }
+
+    @Test fun learnAcceptsShortRingAsWeak() {
+        // only ~0.26 s of ring, then silence: saved as weak, not rejected
         val blip = frames({ if (it < 4) sine(1200.0, 0.6) else ShortArray(1024) })
-        assertNull(RingProfile.learn(blip, baselineDb = -55.0))
+        val p = RingProfile.learn(blip, baselineDb = -55.0)
+        assertNotNull("short ring must be saved", p)
+        assertEquals(0, p!!.quality)
+        assertEquals("ضعیف ولی ذخیره شد", p.qualityLabel)
+    }
+
+    @Test fun learnRejectsClick() {
+        val click = frames({ if (it < 2) sine(1200.0, 0.9) else ShortArray(1024) })
+        assertNull(RingProfile.learn(click, baselineDb = -55.0))
+    }
+
+    @Test fun learnAcceptsScoBandlimitedQuietRing() {
+        // Bluetooth SCO: narrowband (fundamental + weak harmonic), quiet,
+        // with mic hiss — the exact case that kept failing on the real phone
+        val sco = frames({ i ->
+            val r = Random(100 + i)
+            ShortArray(1024) {
+                (32767 * (0.015 * sin(2 * PI * 1200.0 * it / 16000) +
+                    0.006 * sin(2 * PI * 2400.0 * it / 16000) +
+                    (r.nextDouble() * 2 - 1) * 0.003)).toInt().toShort()
+            }
+        })
+        val p = RingProfile.learn(sco, baselineDb = -52.0)
+        assertNotNull("SCO ring must learn (peak would be ~-39 dB)", p)
+        // and detection with that profile fires on the same quiet SCO ring
+        val d = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired = false
+        for (i in 0 until 20) if (d.feed(sco[i % sco.size], 1024, i * 64L)) fired = true
+        assertTrue("learned SCO ring must be detected", fired)
+    }
+
+    @Test fun weakProfileStillDetectsItsRingNotAmbient() {
+        val quiet = frames({ sine(1200.0, 0.005) }) // ~-49 dB
+        val p = RingProfile.learn(quiet, baselineDb = -55.0)!!
+        val d = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired = false
+        for (i in 0 until 20) if (d.feed(sine(1200.0, 0.005), 1024, i * 64L)) fired = true
+        assertTrue("ring at learned loudness must fire", fired)
+        val d2 = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired2 = false
+        for (i in 0 until 30) if (d2.feed(sine(1200.0, 0.001), 1024, 100_000 + i * 64L)) fired2 = true
+        assertFalse("ambient-level sound must not fire", fired2)
+    }
+
+    @Test fun qualityEncodeDecodeAndV2Compat() {
+        val p = RingProfile.learn(frames({ if (it < 4) sine(1200.0, 0.6) else ShortArray(1024) }),
+            baselineDb = -55.0)!!
+        val q = RingProfile.decode(p.encode())
+        assertNotNull(q); assertEquals(p.quality, q!!.quality)
+        // v1.2-encoded profile (v2 format) still decodes, quality defaults good
+        val v2 = "v2|-12.0|-52.0|880.0|" + p.bands.joinToString(",") { "%.5f".format(it) }
+        val old = RingProfile.decode(v2)
+        assertNotNull(old); assertEquals(2, old!!.quality)
     }
 
     @Test fun learnRejectsLoudNoise() {
@@ -214,6 +275,25 @@ class DetectorTest {
         sim.stopAlarm(60_000) // auto-timeout path, same stopAlarm()
         sim.ring(63_000, f = ring)
         assertEquals("ring after timeout alarms", 2, sim.alarms)
+    }
+
+    // ---- v1.3 regression: ONE alarm sound, never alarm x2 ----
+
+    @Test fun alarmNotificationIsSilentOnNewChannel() {
+        // The legacy "alarm" channel carries the system default ding and
+        // Android will not let us change it; posting there = siren + ding.
+        assertTrue(ListenService.NOTIFICATION_SILENT)
+        assertTrue(ListenService.ALARM_CHANNEL_ID != ListenService.LEGACY_ALARM_CHANNEL_ID)
+    }
+
+    @Test fun duplicateTriggersProduceSingleAlarm() {
+        // detector + activity + notification all racing: gate fires once
+        val g = AlarmGate()
+        var starts = 0
+        repeat(5) { if (g.tryFire(1_000L + it * 100)) starts++ }
+        assertEquals("exactly one alarm start", 1, starts)
+        g.stop(5_000)
+        assertTrue("next ring after stop fires again", g.tryFire(8_000))
     }
 
     @Test fun gateStopWhenIdleStillRearms() {
