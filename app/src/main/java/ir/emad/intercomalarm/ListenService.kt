@@ -1,0 +1,154 @@
+package ir.emad.intercomalarm
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
+
+class ListenService : Service() {
+    companion object {
+        const val ACTION_STOP = "ir.emad.intercomalarm.STOP"
+        const val ACTION_STOP_ALARM = "ir.emad.intercomalarm.STOP_ALARM"
+        @Volatile var running = false
+        @Volatile var lastDb = -96.0
+        @Volatile var lastHit = false
+        var onStateChanged: (() -> Unit)? = null
+    }
+
+    private var recorder: AudioRecord? = null
+    private var thread: Thread? = null
+    @Volatile private var active = false
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
+            ACTION_STOP_ALARM -> { AlarmPlayer.stop(this); return START_STICKY }
+        }
+        if (!running) startListening()
+        return START_STICKY
+    }
+
+    private fun notification(): Notification {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("listen", "شنود آیفون", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, ListenService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Builder(this, "listen")
+            .setContentTitle("آیفون‌یار در حال شنود است 🎧")
+            .setContentText("صدا فقط روی همین گوشی پردازش می‌شود")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(open)
+            .addAction(android.R.drawable.ic_media_pause, "توقف", stop)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startListening() {
+        if (Build.VERSION.SDK_INT >= 34)
+            startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        else startForeground(1, notification())
+
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "intercom:listen").apply { acquire() }
+
+        val sr = FrameAnalyzer.SAMPLE_RATE
+        val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = try {
+            AudioRecord(MediaRecorder.AudioSource.MIC, sr, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sr * 2))
+        } catch (e: SecurityException) { stopAll(); return }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { stopAll(); return }
+        recorder = rec
+        active = true; running = true
+        onStateChanged?.invoke()
+        rec.startRecording()
+
+        thread = Thread {
+            val frame = ShortArray(1024) // 64ms
+            var detector = newDetector()
+            var cfgCheck = 0L
+            while (active) {
+                val n = rec.read(frame, 0, frame.size)
+                if (n <= 0) continue
+                val now = SystemClock.elapsedRealtime()
+                if (now - cfgCheck > 1000) { cfgCheck = now; detector.config = config() }
+                val fired = detector.feed(frame, n, now)
+                lastDb = detector.lastDb
+                lastHit = detector.isHit(frame, n)
+                if (fired) triggerAlarm()
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun config() = DetectorConfig(
+        sensitivity = Prefs.getSensitivity(this),
+        ringFreqHz = Prefs.getRingFreq(this)
+    )
+    private fun newDetector() = RingDetector(config())
+
+    private fun triggerAlarm() {
+        AlarmPlayer.start(this, Prefs.getVibrate(this))
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("alarm", "آلارم آیفون", NotificationManager.IMPORTANCE_HIGH).apply {
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        })
+        val full = PendingIntent.getActivity(this, 2, Intent(this, AlarmActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notif = Notification.Builder(this, "alarm")
+            .setContentTitle("🔔 آیفون زنگ خورد!")
+            .setContentText("یکی دم دره — برای قطع آلارم بزن")
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setFullScreenIntent(full, true)
+            .setContentIntent(full)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(2, notif)
+        // also try direct launch (works when app recently used / permission granted)
+        try {
+            startActivity(Intent(this, AlarmActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+        } catch (_: Exception) {}
+        // auto-stop after configured duration
+        val sec = Prefs.getAlarmSec(this)
+        Thread {
+            SystemClock.sleep(sec * 1000L)
+            if (AlarmPlayer.playing) AlarmPlayer.stop(this)
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun stopAll() {
+        active = false; running = false
+        AlarmPlayer.stop(this)
+        try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
+        recorder = null
+        try { wakeLock?.release() } catch (_: Exception) {}
+        onStateChanged?.invoke()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        active = false; running = false
+        try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
+        try { wakeLock?.release() } catch (_: Exception) {}
+        onStateChanged?.invoke()
+        super.onDestroy()
+    }
+}
