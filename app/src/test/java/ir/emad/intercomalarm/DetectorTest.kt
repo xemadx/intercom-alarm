@@ -161,4 +161,67 @@ class DetectorTest {
         assertEquals(0, MicChoice.choose(types, MicSource.AUTO))
         assertEquals(-1, MicChoice.choose(emptyList(), MicSource.AUTO))
     }
+
+    // ---- v1.2 regression: stop button + next ring must alarm again ----
+
+    /** Mirrors ListenService loop: gate first, rearm once, then feed. */
+    private class Sim(val detector: RingDetector, val gate: AlarmGate) {
+        var pendingRearm = false
+        var alarms = 0
+        fun frame(f: ShortArray, now: Long) {
+            if (!gate.canDetect(now)) return // siren/grace: detector not fed
+            if (pendingRearm) { pendingRearm = false; detector.rearm() }
+            if (detector.feed(f, f.size, now) && gate.tryFire(now)) alarms++
+        }
+        fun ring(fromMs: Long, frames: Int = 20, f: ShortArray) {
+            for (i in 0 until frames) frame(f, fromMs + i * 64L)
+        }
+        /** The one stop path: button / notification action / timeout. */
+        fun stopAlarm(now: Long) { gate.stop(now); pendingRearm = true }
+    }
+
+    @Test fun ringStopRingAlarmsAgain() {
+        val sim = Sim(RingDetector(DetectorConfig(sensitivity = 60)), AlarmGate())
+        val ring = sine(900.0, 0.4)
+        sim.ring(0, f = ring)
+        assertEquals("first ring alarms", 1, sim.alarms)
+        assertTrue(sim.gate.alarming)
+        // while siren plays, mic hears the siren itself: must NOT re-fire
+        // (v1.1 bug: re-fire after cooldown made stop look broken)
+        sim.ring(40_000, frames = 100, f = sine(880.0, 0.9))
+        assertEquals("own siren must not re-fire", 1, sim.alarms)
+        // user taps قطع آلارم at t=50s
+        sim.stopAlarm(50_000)
+        assertFalse(sim.gate.alarming)
+        // immediate echo within grace: no alarm
+        sim.ring(50_500, frames = 10, f = ring)
+        assertEquals("grace blocks echo", 1, sim.alarms)
+        // next real ring after grace: MUST alarm again (v1.1: 30s cooldown
+        // was never reset, so this produced nothing)
+        sim.ring(53_000, f = ring)
+        assertEquals("second ring alarms again", 2, sim.alarms)
+        // and a third cycle too
+        sim.stopAlarm(60_000)
+        sim.ring(63_000, f = ring)
+        assertEquals("third ring alarms again", 3, sim.alarms)
+    }
+
+    @Test fun timeoutStopRearmsForNextRing() {
+        val sim = Sim(RingDetector(DetectorConfig(sensitivity = 60)), AlarmGate())
+        val ring = sine(900.0, 0.4)
+        sim.ring(0, f = ring)
+        assertEquals(1, sim.alarms)
+        sim.stopAlarm(60_000) // auto-timeout path, same stopAlarm()
+        sim.ring(63_000, f = ring)
+        assertEquals("ring after timeout alarms", 2, sim.alarms)
+    }
+
+    @Test fun gateStopWhenIdleStillRearms() {
+        val g = AlarmGate()
+        assertFalse(g.stop(1_000))
+        assertFalse(g.canDetect(2_000)) // grace
+        assertTrue(g.canDetect(4_000))
+        assertTrue(g.tryFire(4_000))
+        assertFalse("no double fire while alarming", g.tryFire(5_000))
+    }
 }

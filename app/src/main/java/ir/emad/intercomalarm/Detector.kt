@@ -155,7 +155,10 @@ data class DetectorConfig(
     val requiredHits: Int = 5,
     val windowMs: Long = 1800,
     val minSpanMs: Long = 350,
-    val cooldownMs: Long = 30_000
+    // v1.2: no long detector cooldown. The old 30 s cooldown was never reset
+    // when the user stopped the alarm, so a second ring right after stopping
+    // produced no alarm. Re-arming is owned by AlarmGate (short grace only).
+    val cooldownMs: Long = 0
 ) {
     val thresholdDb: Double get() = -18.0 - (sensitivity.coerceIn(0, 100) / 100.0) * 34.0
 }
@@ -167,6 +170,9 @@ class RingDetector(var config: DetectorConfig) {
     var lastSimilarity: Double = 0.0; private set
 
     fun reset() { hitTimes.clear() }
+
+    /** Clear all partial hits and any cooldown so the next ring can fire. */
+    fun rearm() { hitTimes.clear(); cooldownUntil = 0L }
 
     fun isHit(frame: ShortArray, length: Int): Boolean {
         val db = FrameAnalyzer.rmsDb(frame, length)
@@ -197,4 +203,46 @@ class RingDetector(var config: DetectorConfig) {
         }
         return false
     }
+}
+
+/**
+ * Single source of truth for alarm state (v1.2 fix).
+ *
+ * v1.1 bugs this fixes:
+ *  1. The detector kept listening while the siren played. After the 30 s
+ *     cooldown expired the microphone heard the app's OWN siren, fired again
+ *     and restarted the alarm — so tapping «قطع آلارم» looked like it did
+ *     nothing. Now detection is gated off while alarming.
+ *  2. The 30 s cooldown was never reset on stop, so the next ring produced
+ *     no alarm. Now stopping (button, notification action, or timeout — all
+ *     the same path) re-arms detection after a short grace period that lets
+ *     the siren's echo die, and the next ring alarms again.
+ */
+class AlarmGate(private val graceMs: Long = 2_500) {
+    @Volatile var alarming = false; private set
+    @Volatile var rearmAtMs = 0L; private set
+
+    /** True only when detection may run: not alarming and grace has passed. */
+    fun canDetect(nowMs: Long): Boolean = !alarming && nowMs >= rearmAtMs
+
+    /** Detector fired. Returns true if this call should start the alarm. */
+    @Synchronized fun tryFire(nowMs: Long): Boolean {
+        if (!canDetect(nowMs)) return false
+        alarming = true
+        return true
+    }
+
+    /**
+     * Stop the alarm from ANY source (alarm-screen button, notification
+     * action, auto-timeout). Returns true if an alarm was actually sounding.
+     * Always re-arms: the next ring after the grace period alarms again.
+     */
+    @Synchronized fun stop(nowMs: Long): Boolean {
+        val was = alarming
+        alarming = false
+        rearmAtMs = nowMs + graceMs
+        return was
+    }
+
+    @Synchronized fun reset() { alarming = false; rearmAtMs = 0L }
 }

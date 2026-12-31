@@ -30,6 +30,8 @@ object AlarmPlayer {
     @Volatile private var vibThread: Thread? = null
     @Volatile private var vibrator: Vibrator? = null
     @Volatile var playing = false; private set
+    /** Incremented on every start; stale timeouts/writers check it. */
+    @Volatile var generation = 0; private set
 
     private fun defaultVibrator(ctx: Context): Vibrator? = try {
         if (Build.VERSION.SDK_INT >= 31)
@@ -45,6 +47,7 @@ object AlarmPlayer {
     fun start(ctx: Context, vibrate: Boolean) {
         if (playing) return
         playing = true
+        val gen = ++generation
         val appCtx = ctx.applicationContext
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
@@ -86,15 +89,25 @@ object AlarmPlayer {
             val chunk = ShortArray(sr / 10)
             var phase = 0.0
             var tick = 0
-            while (playing) {
+            // Non-blocking writes + generation check: a writer blocked in a
+            // blocking write() could keep feeding the track after the stop
+            // tap, making «قطع آلارم» look broken. Now stop is immediate.
+            while (playing && gen == generation) {
                 val freq = if ((tick / 4) % 2 == 0) 880.0 else 1320.0
                 for (i in chunk.indices) {
                     phase += 2 * PI * freq / sr
                     chunk[i] = (sin(phase) * 0.95 * 32767).toInt().toShort()
                 }
                 tick++
+                var wrote = 0
                 for (t in made) {
-                    try { t.write(chunk, 0, chunk.size) } catch (_: Exception) {}
+                    try {
+                        val w = t.write(chunk, 0, chunk.size, AudioTrack.WRITE_NON_BLOCKING)
+                        if (w > 0) wrote = maxOf(wrote, w)
+                    } catch (_: Exception) {}
+                }
+                if (wrote == 0) {
+                    try { Thread.sleep(40) } catch (_: InterruptedException) { break }
                 }
             }
         }.apply { isDaemon = true; start() }
@@ -104,7 +117,7 @@ object AlarmPlayer {
             vibrator = vib
             if (vib != null) {
                 vibThread = Thread {
-                    while (playing) {
+                    while (playing && gen == generation) {
                         try {
                             vib.vibrate(VibrationEffect.createOneShot(600, VibrationEffect.DEFAULT_AMPLITUDE))
                         } catch (_: Exception) { break }
@@ -126,10 +139,19 @@ object AlarmPlayer {
         val appCtx = ctx.applicationContext
         try { defaultVibrator(appCtx)?.cancel() } catch (_: Exception) {}
         try { legacyVibrator(appCtx)?.cancel() } catch (_: Exception) {}
-        for (t in tracks) {
-            try { t.pause(); t.flush(); t.stop(); t.release() } catch (_: Exception) {}
-        }
+        // Silence synchronously (pause+flush), release off the caller's
+        // thread so the stop tap never blocks on AudioTrack teardown.
+        val old = tracks
         tracks = emptyList()
+        for (t in old) {
+            try { t.pause(); t.flush() } catch (_: Exception) {}
+        }
+        Thread {
+            for (t in old) {
+                try { t.stop() } catch (_: Exception) {}
+                try { t.release() } catch (_: Exception) {}
+            }
+        }.apply { isDaemon = true; start() }
         try {
             val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             @Suppress("DEPRECATION") am.isSpeakerphoneOn = false

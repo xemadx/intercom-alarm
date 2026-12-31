@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
@@ -24,6 +25,31 @@ class ListenService : Service() {
         @Volatile var lastHit = false
         @Volatile var activeMicName = ""
         var onStateChanged: (() -> Unit)? = null
+        @Volatile private var instance: ListenService? = null
+
+        /**
+         * THE one stop path (v1.2). Alarm-screen button, notification action
+         * and auto-timeout all call this: silence + vibration off, alarm
+         * notification cancelled, detector re-armed after a short grace so
+         * the NEXT ring alarms again. Works even if listening is off
+         * (test alarm).
+         */
+        fun stopAlarm(ctx: Context) {
+            AlarmPlayer.stop(ctx)
+            try {
+                ctx.getSystemService(NotificationManager::class.java)?.cancel(2)
+            } catch (_: Exception) {}
+            instance?.onAlarmStopped()
+        }
+    }
+
+    /** Alarm state truth: gated detection + re-arm on stop. */
+    private val gate = AlarmGate()
+    @Volatile private var pendingRearm = false
+
+    private fun onAlarmStopped() {
+        gate.stop(SystemClock.elapsedRealtime())
+        pendingRearm = true // listening thread clears detector hits/cooldown
     }
 
     private var recorder: AudioRecord? = null
@@ -36,7 +62,7 @@ class ListenService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopAll(); return START_NOT_STICKY }
-            ACTION_STOP_ALARM -> { AlarmPlayer.stop(this); return START_STICKY }
+            ACTION_STOP_ALARM -> { stopAlarm(this); return START_STICKY }
         }
         if (!running) startListening()
         return START_STICKY
@@ -61,6 +87,8 @@ class ListenService : Service() {
     }
 
     private fun startListening() {
+        instance = this
+        gate.reset(); pendingRearm = false
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         else startForeground(1, notification())
@@ -96,6 +124,15 @@ class ListenService : Service() {
                 if (n <= 0) continue
                 val now = SystemClock.elapsedRealtime()
                 if (now - cfgCheck > 1000) { cfgCheck = now; detector.config = config() }
+                if (!gate.canDetect(now)) {
+                    // Alarm sounding (or short grace after stop): do NOT feed
+                    // the detector — the mic hears our own siren and v1.1
+                    // re-fired it, so «قطع آلارم» appeared to do nothing.
+                    lastDb = FrameAnalyzer.rmsDb(frame, n)
+                    lastHit = false
+                    continue
+                }
+                if (pendingRearm) { pendingRearm = false; detector.rearm() }
                 val fired = detector.feed(frame, n, now)
                 lastDb = detector.lastDb
                 lastHit = detector.isHit(frame, n)
@@ -111,14 +148,23 @@ class ListenService : Service() {
     private fun newDetector() = RingDetector(config())
 
     private fun triggerAlarm() {
+        if (!gate.tryFire(SystemClock.elapsedRealtime())) return
         AlarmPlayer.start(this, Prefs.getVibrate(this))
+        val gen = AlarmPlayer.generation
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("alarm", "آلارم آیفون", NotificationManager.IMPORTANCE_HIGH).apply {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             enableVibration(false) // vibration is owned by AlarmPlayer so stop always cancels it
             setSound(null, null)
         })
-        val full = PendingIntent.getActivity(this, 2, Intent(this, AlarmActivity::class.java),
+        val alarmIntent = Intent(this, AlarmActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val full = PendingIntent.getActivity(this, 2, alarmIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        // notification «قطع آلارم» action -> same stop path as the button
+        val stopPi = PendingIntent.getService(this, 3,
+            Intent(this, ListenService::class.java).setAction(ACTION_STOP_ALARM),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notif = Notification.Builder(this, "alarm")
             .setContentTitle("🔔 آیفون زنگ خورد!")
@@ -127,25 +173,27 @@ class ListenService : Service() {
             .setCategory(Notification.CATEGORY_ALARM)
             .setFullScreenIntent(full, true)
             .setContentIntent(full)
+            .addAction(android.R.drawable.ic_media_pause, "قطع آلارم ✋", stopPi)
             .setAutoCancel(true)
             .setVibrate(longArrayOf(0))
             .build()
         nm.notify(2, notif)
         // also try direct launch (works when app recently used / permission granted)
-        try {
-            startActivity(Intent(this, AlarmActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
-        } catch (_: Exception) {}
-        // auto-stop after configured duration
+        try { startActivity(alarmIntent) } catch (_: Exception) {}
+        // auto-stop after configured duration — generation-checked so a
+        // stale timeout can never kill a NEWER alarm, and routed through
+        // stopAlarm so detection re-arms for the next ring.
         val sec = Prefs.getAlarmSec(this)
         Thread {
             SystemClock.sleep(sec * 1000L)
-            if (AlarmPlayer.playing) AlarmPlayer.stop(this)
+            if (AlarmPlayer.playing && AlarmPlayer.generation == gen) stopAlarm(this)
         }.apply { isDaemon = true; start() }
     }
 
     private fun stopAll() {
         active = false; running = false
+        if (instance === this) instance = null
+        gate.reset()
         activeMicName = ""
         AlarmPlayer.stop(this)
         MicDevices.stopBluetoothRoute(this)
@@ -159,6 +207,8 @@ class ListenService : Service() {
 
     override fun onDestroy() {
         active = false; running = false
+        if (instance === this) instance = null
+        gate.reset()
         AlarmPlayer.stop(this) // tone + vibration never outlive the service
         MicDevices.stopBluetoothRoute(this)
         try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
