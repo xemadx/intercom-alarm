@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioDeviceInfo
 import android.media.AudioTrack
 import android.os.Build
 import android.os.VibrationEffect
@@ -12,21 +13,45 @@ import android.os.VibratorManager
 import kotlin.math.PI
 import kotlin.math.sin
 
-/** Loud generated siren (no assets) on alarm stream + vibration. */
+/**
+ * Loud generated siren (no assets) on alarm stream + vibration.
+ *
+ * Vibration fix (v1.1): v1.0 used an infinitely repeating waveform
+ * (repeat index 0) and relied on a single cancel() from whichever context
+ * stopped the alarm — in practice the vibration kept going after stopping.
+ * Now each buzz is a finite one-shot re-issued by a loop thread only while
+ * [playing] is true, and stop() cancels the exact Vibrator instance that was
+ * used plus the system default and legacy service, repeatedly. Even if a
+ * cancel were missed, a buzz ends by itself within 600 ms.
+ */
 object AlarmPlayer {
-    @Volatile private var track: AudioTrack? = null
+    @Volatile private var tracks: List<AudioTrack> = emptyList()
     @Volatile private var thread: Thread? = null
+    @Volatile private var vibThread: Thread? = null
+    @Volatile private var vibrator: Vibrator? = null
     @Volatile var playing = false; private set
+
+    private fun defaultVibrator(ctx: Context): Vibrator? = try {
+        if (Build.VERSION.SDK_INT >= 31)
+            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        else @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    } catch (_: Exception) { null }
+
+    @Suppress("DEPRECATION")
+    private fun legacyVibrator(ctx: Context): Vibrator? = try {
+        ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    } catch (_: Exception) { null }
 
     fun start(ctx: Context, vibrate: Boolean) {
         if (playing) return
         playing = true
-        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val appCtx = ctx.applicationContext
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
         am.setStreamVolume(AudioManager.STREAM_ALARM, max, 0)
         val sr = 44100
         val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val t = AudioTrack.Builder()
+        fun makeTrack(): AudioTrack = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ALARM)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
@@ -36,39 +61,89 @@ object AlarmPlayer {
             .setBufferSizeInBytes(maxOf(minBuf, sr))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        track = t
-        t.play()
+        // User-chosen alarm output: phone loudspeaker (default), Bluetooth
+        // headset, or both (one track per device). Bluetooth absent -> speaker.
+        val outputChoice = Prefs.getAlarmOutput(appCtx)
+        val devices: List<AudioDeviceInfo?> = try {
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { it.isSink }
+            val idxs = SpeakerChoice.chooseOutputs(outputs.map { it.type }, outputChoice)
+            if (idxs.isEmpty()) listOf(null) else idxs.map { outputs[it] }
+        } catch (_: Exception) { listOf(null) }
+        val made = devices.map { dev ->
+            makeTrack().also { t ->
+                try {
+                    if (dev != null && Build.VERSION.SDK_INT >= 23) t.preferredDevice = dev
+                } catch (_: Exception) {}
+                t.play()
+            }
+        }
+        tracks = made
+        try {
+            @Suppress("DEPRECATION") am.isSpeakerphoneOn =
+                outputChoice != AlarmOutput.BLUETOOTH
+        } catch (_: Exception) {}
         thread = Thread {
-            val chunk = ShortArray(sr / 10) // 100ms
+            val chunk = ShortArray(sr / 10)
             var phase = 0.0
             var tick = 0
             while (playing) {
-                val freq = if ((tick / 4) % 2 == 0) 880.0 else 1320.0 // alternate every 400ms
+                val freq = if ((tick / 4) % 2 == 0) 880.0 else 1320.0
                 for (i in chunk.indices) {
                     phase += 2 * PI * freq / sr
                     chunk[i] = (sin(phase) * 0.95 * 32767).toInt().toShort()
                 }
                 tick++
-                t.write(chunk, 0, chunk.size)
+                for (t in made) {
+                    try { t.write(chunk, 0, chunk.size) } catch (_: Exception) {}
+                }
             }
         }.apply { isDaemon = true; start() }
 
         if (vibrate) {
-            val vib = if (Build.VERSION.SDK_INT >= 31)
-                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
-            else @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            vib.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 250, 600, 250), 0))
+            val vib = defaultVibrator(appCtx)
+            vibrator = vib
+            if (vib != null) {
+                vibThread = Thread {
+                    while (playing) {
+                        try {
+                            vib.vibrate(VibrationEffect.createOneShot(600, VibrationEffect.DEFAULT_AMPLITUDE))
+                        } catch (_: Exception) { break }
+                        try { Thread.sleep(850) } catch (_: InterruptedException) { break }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
         }
     }
 
+    /** Stops tone AND vibration immediately, from any caller/context. Idempotent. */
     fun stop(ctx: Context) {
         playing = false
-        thread = null
-        try { track?.pause(); track?.flush(); track?.stop(); track?.release() } catch (_: Exception) {}
-        track = null
-        val vib = if (Build.VERSION.SDK_INT >= 31)
-            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
-        else @Suppress("DEPRECATION") ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-        vib.cancel()
+        vibThread?.interrupt(); vibThread = null
+        thread?.interrupt(); thread = null
+        // cancel every handle we might have vibrated through
+        try { vibrator?.cancel() } catch (_: Exception) {}
+        vibrator = null
+        val appCtx = ctx.applicationContext
+        try { defaultVibrator(appCtx)?.cancel() } catch (_: Exception) {}
+        try { legacyVibrator(appCtx)?.cancel() } catch (_: Exception) {}
+        for (t in tracks) {
+            try { t.pause(); t.flush(); t.stop(); t.release() } catch (_: Exception) {}
+        }
+        tracks = emptyList()
+        try {
+            val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            @Suppress("DEPRECATION") am.isSpeakerphoneOn = false
+        } catch (_: Exception) {}
+        // belt and braces: cancel again shortly after, in case a buzz was
+        // being issued concurrently with the stop tap
+        Thread {
+            for (delay in longArrayOf(120, 350)) {
+                try { Thread.sleep(delay) } catch (_: InterruptedException) { return@Thread }
+                if (!playing) {
+                    try { defaultVibrator(appCtx)?.cancel() } catch (_: Exception) {}
+                    try { legacyVibrator(appCtx)?.cancel() } catch (_: Exception) {}
+                }
+            }
+        }.apply { isDaemon = true; start() }
     }
 }

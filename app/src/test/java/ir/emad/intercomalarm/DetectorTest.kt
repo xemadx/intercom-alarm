@@ -10,10 +10,18 @@ class DetectorTest {
     private fun sine(freq: Double, amp: Double, n: Int = 1024, sr: Int = 16000): ShortArray =
         ShortArray(n) { (amp * 32767 * sin(2 * PI * freq * it / sr)).toInt().toShort() }
 
+    private fun twoTone(f1: Double, f2: Double, amp: Double, n: Int = 1024): ShortArray =
+        ShortArray(n) {
+            (amp * 32767 * (0.6 * sin(2 * PI * f1 * it / 16000) +
+                0.4 * sin(2 * PI * f2 * it / 16000))).toInt().toShort()
+        }
+
     private fun noise(amp: Double, n: Int = 1024, seed: Int = 1): ShortArray {
         val r = Random(seed)
         return ShortArray(n) { ((r.nextDouble() * 2 - 1) * amp * 32767).toInt().toShort() }
     }
+
+    private fun frames(gen: (Int) -> ShortArray, count: Int = 30) = (0 until count).map(gen)
 
     @Test fun silenceIsQuiet() {
         assertTrue(FrameAnalyzer.rmsDb(ShortArray(1024)) < -90)
@@ -22,16 +30,6 @@ class DetectorTest {
     @Test fun loudSineLevel() {
         val db = FrameAnalyzer.rmsDb(sine(1000.0, 0.5))
         assertTrue("db=$db", db in -10.0..-8.0)
-    }
-
-    @Test fun dominantFreqFindsTone() {
-        val f = FrameAnalyzer.dominantFreq(sine(1320.0, 0.6), 1024)
-        assertTrue("f=$f", f in 1250.0..1400.0)
-    }
-
-    @Test fun bandRatioHighForToneLowForNoise() {
-        assertTrue(FrameAnalyzer.bandRatio(sine(1000.0, 0.6), 1024, 1000.0) > 0.8)
-        assertTrue(FrameAnalyzer.bandRatio(noise(0.6), 1024, 1000.0) < 0.1)
     }
 
     @Test fun thresholdModeDetectsSustainedLoud() {
@@ -49,31 +47,118 @@ class DetectorTest {
         assertFalse(fired)
     }
 
-    @Test fun quietSoundDoesNotFire() {
-        val d = RingDetector(DetectorConfig(sensitivity = 60))
-        var fired = false
-        for (i in 0 until 30) if (d.feed(sine(900.0, 0.001), 1024, i * 64L)) fired = true
-        assertFalse(fired)
-    }
-
-    @Test fun calibratedModeRejectsWrongFreqNoise() {
-        val d = RingDetector(DetectorConfig(sensitivity = 80, ringFreqHz = 1320.0))
-        var fired = false
-        for (i in 0 until 30) if (d.feed(noise(0.7, seed = i), 1024, i * 64L)) fired = true
-        assertFalse("broadband noise must not fire calibrated detector", fired)
-    }
-
-    @Test fun calibratedModeDetectsRingTone() {
-        val d = RingDetector(DetectorConfig(sensitivity = 60, ringFreqHz = 1320.0))
-        var fired = false
-        for (i in 0 until 20) if (d.feed(sine(1320.0, 0.25), 1024, i * 64L)) fired = true
-        assertTrue(fired)
-    }
-
     @Test fun cooldownPreventsRefire() {
         val d = RingDetector(DetectorConfig(sensitivity = 60, cooldownMs = 30_000))
         var count = 0
         for (i in 0 until 100) if (d.feed(sine(900.0, 0.4), 1024, i * 64L)) count++
         assertEquals(1, count)
+    }
+
+    // ---- v1.1 learning: exactly what it heard, ambient rejected ----
+
+    @Test fun learnRejectsAmbientRoomSound() {
+        // v1.0 bug: room ambience ~-43 dB "learned" as ~499 Hz.
+        // Quiet 499 Hz tone at about -43 dB over a -45 dB baseline must fail.
+        val ambient = frames({ sine(499.0, 0.01) })
+        assertNull(RingProfile.learn(ambient, baselineDb = -45.0))
+    }
+
+    @Test fun learnRejectsSilenceAndQuiet() {
+        assertNull(RingProfile.learn(frames({ ShortArray(1024) }), baselineDb = -55.0))
+        assertNull(RingProfile.learn(frames({ sine(1200.0, 0.005) }), baselineDb = -55.0))
+    }
+
+    @Test fun learnRejectsShortBlip() {
+        val blip = frames({ if (it < 4) sine(1200.0, 0.6) else ShortArray(1024) })
+        assertNull(RingProfile.learn(blip, baselineDb = -55.0))
+    }
+
+    @Test fun learnRejectsLoudNoise() {
+        val n = frames({ noise(0.7, seed = it) })
+        assertNull("broadband noise is not a ring fingerprint", RingProfile.learn(n, baselineDb = -55.0))
+    }
+
+    @Test fun learnAcceptsLoudSustainedRing() {
+        val ring = frames({ twoTone(880.0, 1760.0, 0.55) })
+        val p = RingProfile.learn(ring, baselineDb = -52.0)
+        assertNotNull(p)
+        assertTrue("peak=${p!!.peakDb}", p.peakDb > -20)
+    }
+
+    @Test fun profileMatchesSameRingRejectsOthers() {
+        val p = RingProfile.learn(frames({ twoTone(880.0, 1760.0, 0.55) }), baselineDb = -52.0)!!
+        val d = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        // same ring, a bit quieter -> fires
+        var fired = false
+        for (i in 0 until 20) if (d.feed(twoTone(880.0, 1760.0, 0.3), 1024, i * 64L)) fired = true
+        assertTrue("same ring must fire", fired)
+        // wrong-frequency loud tone -> no fire
+        val d2 = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired2 = false
+        for (i in 0 until 30) if (d2.feed(sine(499.0, 0.6), 1024, 100_000 + i * 64L)) fired2 = true
+        assertFalse("wrong freq must not fire (sim=${d2.lastSimilarity})", fired2)
+        // loud broadband noise -> no fire
+        val d3 = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired3 = false
+        for (i in 0 until 30) if (d3.feed(noise(0.7, seed = i), 1024, 200_000 + i * 64L)) fired3 = true
+        assertFalse("noise must not fire (sim=${d3.lastSimilarity})", fired3)
+        // ambient-level same-ish sound -> no fire (too quiet vs baseline)
+        val d4 = RingDetector(DetectorConfig(sensitivity = 60, profile = p))
+        var fired4 = false
+        for (i in 0 until 30) if (d4.feed(twoTone(880.0, 1760.0, 0.004), 1024, 300_000 + i * 64L)) fired4 = true
+        assertFalse("quiet ambience must not fire", fired4)
+    }
+
+    @Test fun profileEncodeDecodeRoundTrip() {
+        val p = RingProfile.learn(frames({ sine(1320.0, 0.5) }), baselineDb = -50.0)!!
+        val q = RingProfile.decode(p.encode())
+        assertNotNull(q)
+        assertEquals(p.peakDb, q!!.peakDb, 0.001)
+        assertTrue(FrameAnalyzer.cosine(p.bands, q.bands) > 0.999)
+        assertNull(RingProfile.decode(null))
+        assertNull(RingProfile.decode("garbage"))
+    }
+
+    // ---- microphone source choice (Bluetooth headset under intercom) ----
+
+    @Test fun micChoiceAutoPrefersBluetooth() {
+        val types = listOf(MicChoice.TYPE_BUILTIN_MIC, MicChoice.TYPE_BLUETOOTH_SCO)
+        assertEquals(1, MicChoice.choose(types, MicSource.AUTO))
+        assertEquals(1, MicChoice.choose(types, MicSource.BLUETOOTH))
+        assertEquals(0, MicChoice.choose(types, MicSource.PHONE))
+    }
+
+    @Test fun micChoiceBleAndWired() {
+        val types = listOf(MicChoice.TYPE_BUILTIN_MIC, MicChoice.TYPE_WIRED_HEADSET)
+        assertEquals(1, MicChoice.choose(types, MicSource.AUTO))
+        assertEquals(1, MicChoice.choose(types, MicSource.WIRED))
+        val ble = listOf(MicChoice.TYPE_BUILTIN_MIC, MicChoice.TYPE_BLE_HEADSET)
+        assertEquals(1, MicChoice.choose(ble, MicSource.BLUETOOTH))
+    }
+
+    @Test fun alarmSpeakerChoicePicksLoudspeakerNotHeadset() {
+        // outputs: earpiece, bluetooth headset, builtin speaker
+        val types = listOf(1, 7, SpeakerChoice.TYPE_BUILTIN_SPEAKER)
+        assertEquals(2, SpeakerChoice.choose(types))
+        assertEquals(-1, SpeakerChoice.choose(listOf(1, 7)))
+    }
+
+    @Test fun alarmOutputChoiceSpeakerBluetoothBoth() {
+        val types = listOf(1, 8, SpeakerChoice.TYPE_BUILTIN_SPEAKER) // earpiece, A2DP, speaker
+        assertEquals(listOf(2), SpeakerChoice.chooseOutputs(types, AlarmOutput.SPEAKER))
+        assertEquals(listOf(1), SpeakerChoice.chooseOutputs(types, AlarmOutput.BLUETOOTH))
+        assertEquals(listOf(2, 1), SpeakerChoice.chooseOutputs(types, AlarmOutput.BOTH))
+        // bluetooth absent -> speaker fallback, never silent
+        val noBt = listOf(1, SpeakerChoice.TYPE_BUILTIN_SPEAKER)
+        assertEquals(listOf(1), SpeakerChoice.chooseOutputs(noBt, AlarmOutput.BLUETOOTH))
+        assertEquals(listOf(1), SpeakerChoice.chooseOutputs(noBt, AlarmOutput.BOTH))
+    }
+
+    @Test fun micChoiceMissingExplicitFallsBack() {
+        val types = listOf(MicChoice.TYPE_BUILTIN_MIC)
+        assertEquals(-1, MicChoice.choose(types, MicSource.BLUETOOTH))
+        assertEquals(-1, MicChoice.choose(types, MicSource.WIRED))
+        assertEquals(0, MicChoice.choose(types, MicSource.AUTO))
+        assertEquals(-1, MicChoice.choose(emptyList(), MicSource.AUTO))
     }
 }

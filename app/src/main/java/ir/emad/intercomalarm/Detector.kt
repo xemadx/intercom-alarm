@@ -3,13 +3,18 @@ package ir.emad.intercomalarm
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** Pure detection logic — no Android deps, unit-testable with synthetic PCM. */
 object FrameAnalyzer {
     const val SAMPLE_RATE = 16000
 
-    /** RMS level in dBFS (0 = full scale, silence ~ -96). */
+    /** Log-spaced band centres (Hz) for the spectral profile. */
+    val BAND_CENTERS: DoubleArray = DoubleArray(24) { i ->
+        200.0 * (6400.0 / 200.0).pow(i / 23.0)
+    }
+
     fun rmsDb(frame: ShortArray, length: Int = frame.size): Double {
         if (length == 0) return -96.0
         var sum = 0.0
@@ -18,7 +23,6 @@ object FrameAnalyzer {
         return if (rms <= 1e-9) -96.0 else 20 * log10(rms)
     }
 
-    /** Goertzel power at [freq] Hz, normalized 0..~1 for a pure sine at full scale. */
     fun goertzelPower(frame: ShortArray, length: Int, freq: Double, sampleRate: Int = SAMPLE_RATE): Double {
         if (length == 0) return 0.0
         val w = 2 * PI * freq / sampleRate
@@ -32,18 +36,15 @@ object FrameAnalyzer {
         return (4.0 * power) / (length.toDouble() * length)
     }
 
-    /** Fraction of frame energy near [freq] (0..1). High for a tonal ring, low for noise/speech. */
     fun bandRatio(frame: ShortArray, length: Int, freq: Double): Double {
         var sum = 0.0
         for (i in 0 until length) { val v = frame[i] / 32768.0; sum += v * v }
-        val total = sum / length // mean square
+        val total = sum / length
         if (total <= 1e-12) return 0.0
-        // sine power at freq = amplitude^2/2 ; goertzelPower ~= amplitude^2
         val band = goertzelPower(frame, length, freq) / 2.0
         return (band / total).coerceIn(0.0, 1.0)
     }
 
-    /** Dominant frequency in 300..4000 Hz by Goertzel scan (log steps + local refine). */
     fun dominantFreq(frame: ShortArray, length: Int): Double {
         var best = 0.0; var bestP = -1.0
         var f = 300.0
@@ -64,49 +65,125 @@ object FrameAnalyzer {
         }
         return best
     }
+
+    /**
+     * Spectral profile of one frame: fraction of tonal power in each of the
+     * 24 log bands. Sums to ~1. This is the "exactly what it heard" fingerprint:
+     * harmonics and timbre included, not just one dominant frequency.
+     */
+    fun bandVector(frame: ShortArray, length: Int): DoubleArray {
+        val v = DoubleArray(BAND_CENTERS.size) { goertzelPower(frame, length, BAND_CENTERS[it]) }
+        val sum = v.sum()
+        if (sum <= 1e-12) return DoubleArray(BAND_CENTERS.size)
+        for (i in v.indices) v[i] /= sum
+        return v
+    }
+
+    fun cosine(a: DoubleArray, b: DoubleArray): Double {
+        if (a.size != b.size) return 0.0
+        var dot = 0.0; var na = 0.0; var nb = 0.0
+        for (i in a.indices) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+        if (na <= 1e-12 || nb <= 1e-12) return 0.0
+        return (dot / (sqrt(na) * sqrt(nb))).coerceIn(0.0, 1.0)
+    }
+}
+
+/** Learned ring fingerprint (v2). Replaces the old single-frequency calibration. */
+data class RingProfile(
+    val bands: DoubleArray,
+    val peakDb: Double,
+    val baselineDb: Double,
+    val dominantFreqHz: Double
+) {
+    fun encode(): String =
+        "v2|$peakDb|$baselineDb|$dominantFreqHz|" + bands.joinToString(",") { "%.5f".format(it) }
+
+    companion object {
+        fun decode(s: String?): RingProfile? {
+            if (s.isNullOrBlank()) return null
+            return try {
+                val p = s.split("|")
+                if (p.size != 5 || p[0] != "v2") return null
+                val bands = p[4].split(",").map { it.toDouble() }.toDoubleArray()
+                if (bands.size != FrameAnalyzer.BAND_CENTERS.size) return null
+                RingProfile(bands, p[1].toDouble(), p[2].toDouble(), p[3].toDouble())
+            } catch (_: Exception) { null }
+        }
+
+        /**
+         * Build a profile from ring-phase frames, or null if no real ring was heard.
+         * A real ring must be LOUD and SUSTAINED well above the ambient baseline
+         * measured just before, and spectrally consistent across frames.
+         * Ambient room noise (the v1.0 bug: it "learned" ~499 Hz of room sound at
+         * about -43 dB) is rejected here.
+         */
+        fun learn(frames: List<ShortArray>, baselineDb: Double): RingProfile? {
+            if (frames.isEmpty()) return null
+            val dbs = frames.map { FrameAnalyzer.rmsDb(it, it.size) }
+            val peak = dbs.max()
+            val loudThreshold = maxOf(-40.0, baselineDb + 10.0)
+            val loudIdx = dbs.indices.filter { dbs[it] >= loudThreshold }
+            // need >= ~0.77 s of loud ring (12 x 64 ms frames), not a click/voice blip
+            if (loudIdx.size < 12) return null
+            if (peak < loudThreshold + 2) return null
+            val vectors = loudIdx.map { FrameAnalyzer.bandVector(frames[it], frames[it].size) }
+            val avg = DoubleArray(FrameAnalyzer.BAND_CENTERS.size)
+            for (v in vectors) for (i in avg.indices) avg[i] += v[i] / vectors.size
+            val sum = avg.sum(); if (sum > 0) for (i in avg.indices) avg[i] /= sum
+            // consistency: most loud frames must look like the average fingerprint
+            val consistent = vectors.count { FrameAnalyzer.cosine(it, avg) >= 0.70 }
+            if (consistent < vectors.size * 0.7) return null
+            // tonality: a ring concentrates power; speech/noise spreads it.
+            // Reject if the top-3 bands hold too little of the profile.
+            val top3 = avg.sortedDescending().take(3).sum()
+            if (top3 < 0.45) return null
+            val loudest = frames[loudIdx.maxByOrNull { dbs[it] } ?: loudIdx.first()]
+            return RingProfile(avg, peak, baselineDb, FrameAnalyzer.dominantFreq(loudest, loudest.size))
+        }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is RingProfile && bands.contentEquals(other.bands) &&
+            peakDb == other.peakDb && baselineDb == other.baselineDb
+    override fun hashCode(): Int = bands.contentHashCode()
 }
 
 data class DetectorConfig(
-    /** 0..100, higher = more sensitive (lower threshold). */
     val sensitivity: Int = 60,
-    /** Calibrated ring frequency, 0 = threshold-only mode. */
-    val ringFreqHz: Double = 0.0,
+    /** Learned ring fingerprint; null = threshold-only mode. */
+    val profile: RingProfile? = null,
     val requiredHits: Int = 5,
     val windowMs: Long = 1800,
     val minSpanMs: Long = 350,
     val cooldownMs: Long = 30_000
 ) {
-    /** dBFS threshold: sensitivity 0 -> -18 dB (only very loud), 100 -> -52 dB. */
     val thresholdDb: Double get() = -18.0 - (sensitivity.coerceIn(0, 100) / 100.0) * 34.0
 }
 
-/**
- * Stateful pattern detector. Feed frames with timestamps; returns true once
- * when a sustained ring-like pattern is seen, then cools down.
- */
 class RingDetector(var config: DetectorConfig) {
     private val hitTimes = ArrayDeque<Long>()
     private var cooldownUntil = 0L
     var lastDb: Double = -96.0; private set
-    var lastBandRatio: Double = 0.0; private set
+    var lastSimilarity: Double = 0.0; private set
 
     fun reset() { hitTimes.clear() }
 
     fun isHit(frame: ShortArray, length: Int): Boolean {
         val db = FrameAnalyzer.rmsDb(frame, length)
         lastDb = db
-        return if (config.ringFreqHz > 0) {
-            val ratio = FrameAnalyzer.bandRatio(frame, length, config.ringFreqHz)
-            lastBandRatio = ratio
-            // tonal match can be a bit quieter than plain threshold
-            db >= config.thresholdDb - 6 && ratio >= 0.22
+        val p = config.profile
+        return if (p != null) {
+            val sim = FrameAnalyzer.cosine(FrameAnalyzer.bandVector(frame, length), p.bands)
+            lastSimilarity = sim
+            // must be clearly above the room baseline from learning time,
+            // near the sensitivity threshold, AND sound like the learned ring
+            db >= maxOf(config.thresholdDb - 6, p.baselineDb + 5) && sim >= 0.78
         } else {
-            lastBandRatio = 0.0
+            lastSimilarity = 0.0
             db >= config.thresholdDb
         }
     }
 
-    /** Returns true exactly on the frame that completes the pattern. */
     fun feed(frame: ShortArray, length: Int, nowMs: Long): Boolean {
         if (nowMs < cooldownUntil) { lastDb = FrameAnalyzer.rmsDb(frame, length); return false }
         while (hitTimes.isNotEmpty() && nowMs - hitTimes.first() > config.windowMs) hitTimes.removeFirst()

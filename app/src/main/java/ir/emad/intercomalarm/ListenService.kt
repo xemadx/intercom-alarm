@@ -22,6 +22,7 @@ class ListenService : Service() {
         @Volatile var running = false
         @Volatile var lastDb = -96.0
         @Volatile var lastHit = false
+        @Volatile var activeMicName = ""
         var onStateChanged: (() -> Unit)? = null
     }
 
@@ -75,11 +76,18 @@ class ListenService : Service() {
         } catch (e: SecurityException) { stopAll(); return }
         if (rec.state != AudioRecord.STATE_INITIALIZED) { stopAll(); return }
         recorder = rec
+        // pick the mic the user chose (Bluetooth headset taped under the
+        // intercom, wired headset, or phone mic) and route SCO if needed
+        val resolved = MicDevices.resolve(this, Prefs.getMicSource(this))
+        activeMicName = resolved.displayName
+        val btRouted = MicDevices.startBluetoothRoute(this, resolved.device)
+        MicDevices.applyPreferred(rec, resolved.device)
         active = true; running = true
         onStateChanged?.invoke()
-        rec.startRecording()
 
         thread = Thread {
+            if (btRouted) SystemClock.sleep(1500) // SCO takes a moment to connect
+            try { rec.startRecording() } catch (_: Exception) {}
             val frame = ShortArray(1024) // 64ms
             var detector = newDetector()
             var cfgCheck = 0L
@@ -98,7 +106,7 @@ class ListenService : Service() {
 
     private fun config() = DetectorConfig(
         sensitivity = Prefs.getSensitivity(this),
-        ringFreqHz = Prefs.getRingFreq(this)
+        profile = Prefs.getProfile(this)
     )
     private fun newDetector() = RingDetector(config())
 
@@ -107,6 +115,8 @@ class ListenService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("alarm", "آلارم آیفون", NotificationManager.IMPORTANCE_HIGH).apply {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            enableVibration(false) // vibration is owned by AlarmPlayer so stop always cancels it
+            setSound(null, null)
         })
         val full = PendingIntent.getActivity(this, 2, Intent(this, AlarmActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -118,6 +128,7 @@ class ListenService : Service() {
             .setFullScreenIntent(full, true)
             .setContentIntent(full)
             .setAutoCancel(true)
+            .setVibrate(longArrayOf(0))
             .build()
         nm.notify(2, notif)
         // also try direct launch (works when app recently used / permission granted)
@@ -135,7 +146,9 @@ class ListenService : Service() {
 
     private fun stopAll() {
         active = false; running = false
+        activeMicName = ""
         AlarmPlayer.stop(this)
+        MicDevices.stopBluetoothRoute(this)
         try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
         recorder = null
         try { wakeLock?.release() } catch (_: Exception) {}
@@ -146,6 +159,8 @@ class ListenService : Service() {
 
     override fun onDestroy() {
         active = false; running = false
+        AlarmPlayer.stop(this) // tone + vibration never outlive the service
+        MicDevices.stopBluetoothRoute(this)
         try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
         try { wakeLock?.release() } catch (_: Exception) {}
         onStateChanged?.invoke()
